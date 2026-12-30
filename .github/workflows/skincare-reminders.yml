@@ -1,0 +1,96 @@
+name: Skincare Reminders
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  reminder:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Authenticate with Google Cloud
+        id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          token_format: access_token
+          workload_identity_provider: projects/967346962664/locations/global/workloadIdentityPools/skin-ritual-github/providers/github-actions
+          service_account: skin-ritual-reminders@daily-skin-ritual.iam.gserviceaccount.com
+          create_credentials_file: false
+          access_token_scopes: https://www.googleapis.com/auth/cloud-platform
+
+      - name: Test skincare notification
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          REMINDER_USER_ID: ${{ secrets.REMINDER_USER_ID }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import json
+          import urllib.request
+          import urllib.error
+          import sys
+
+          project = "daily-skin-ritual"
+          uid = os.environ["REMINDER_USER_ID"]
+          access = os.environ["ACCESS_TOKEN"]
+
+          if not uid or not access:
+              sys.exit("Missing authentication or reminder account ID.")
+
+          headers = {
+              "Authorization": "Bearer " + access,
+              "Content-Type": "application/json"
+          }
+
+          def request(url, payload=None):
+              data = None if payload is None else json.dumps(payload).encode()
+              req = urllib.request.Request(
+                  url, data=data, headers=headers
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as error:
+                  sys.exit("Google API request failed: HTTP " + str(error.code))
+
+          url = (
+              f"https://firestore.googleapis.com/v1/projects/{project}"
+              f"/databases/(default)/documents/reminders/{uid}"
+          )
+
+          fields = request(url)["fields"]
+          token = fields["token"]["stringValue"]
+
+          if not fields["enabled"]["booleanValue"]:
+              sys.exit("Reminders are disabled in the app.")
+
+          if not token:
+              sys.exit("No registered notification token.")
+
+          payload = {
+              "message": {
+                  "token": token,
+                  "notification": {
+                      "title": "Daily Skin Ritual",
+                      "body": "Your skincare reminders are connected! This is a test notification."
+                  },
+                  "webpush": {
+                      "fcm_options": {
+                          "link": "https://thesilentslaysh-debug.github.io/daily-skin-ritual/"
+                      }
+                  }
+              }
+          }
+
+          request(
+              f"https://fcm.googleapis.com/v1/projects/{project}/messages:send",
+              payload
+          )
+
+          print("Test notification accepted by Firebase.")
+          PY
