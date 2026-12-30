@@ -2,10 +2,18 @@ name: Skincare Reminders
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '0,30 8-11,22-23 * * *'
+      timezone: 'Europe/London'
 
 permissions:
   contents: read
   id-token: write
+  actions: read
+
+concurrency:
+  group: skincare-reminders
+  cancel-in-progress: false
 
 jobs:
   reminder:
@@ -23,10 +31,12 @@ jobs:
           create_credentials_file: false
           access_token_scopes: https://www.googleapis.com/auth/cloud-platform
 
-      - name: Test skincare notification
+      - name: Check skincare and send reminder
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
           REMINDER_USER_ID: ${{ secrets.REMINDER_USER_ID }}
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           python3 - <<'PY'
           import os
@@ -34,20 +44,22 @@ jobs:
           import urllib.request
           import urllib.error
           import sys
+          from datetime import datetime, timezone
+          from zoneinfo import ZoneInfo
 
           project = "daily-skin-ritual"
           uid = os.environ["REMINDER_USER_ID"]
           access = os.environ["ACCESS_TOKEN"]
+          london = ZoneInfo("Europe/London")
 
           if not uid or not access:
-              sys.exit("Missing authentication or reminder account ID.")
+              sys.exit("Missing reminder account or authentication.")
 
-          headers = {
-              "Authorization": "Bearer " + access,
-              "Content-Type": "application/json"
-          }
-
-          def request(url, payload=None):
+          def request(url, credential, payload=None):
+              headers = {
+                  "Authorization": "Bearer " + credential,
+                  "Content-Type": "application/json"
+              }
               data = None if payload is None else json.dumps(payload).encode()
               req = urllib.request.Request(
                   url, data=data, headers=headers
@@ -56,30 +68,98 @@ jobs:
                   with urllib.request.urlopen(req, timeout=30) as response:
                       return json.load(response)
               except urllib.error.HTTPError as error:
-                  sys.exit("Google API request failed: HTTP " + str(error.code))
+                  sys.exit("API request failed: HTTP " + str(error.code))
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+
+          run = request(
+              f"https://api.github.com/repos/{repo}/actions/runs/{run_id}",
+              os.environ["GH_TOKEN"]
+          )
+
+          created = datetime.fromisoformat(
+              run["created_at"].replace("Z", "+00:00")
+          )
+
+          now = datetime.now(timezone.utc)
+          delay = (now - created).total_seconds()
+
+          if delay > 900:
+              sys.exit("Skipped: workflow delayed over 15 minutes.")
+
+          local = now.astimezone(london)
+          today = local.strftime("%Y-%m-%d")
+          manual = os.environ["EVENT_NAME"] == "workflow_dispatch"
+
+          if 8 <= local.hour < 12:
+              session = "am"
+          elif 22 <= local.hour < 24:
+              session = "pm"
+          elif manual:
+              session = "test"
+          else:
+              sys.exit("Outside reminder hours.")
 
           url = (
               f"https://firestore.googleapis.com/v1/projects/{project}"
               f"/databases/(default)/documents/reminders/{uid}"
           )
 
-          fields = request(url)["fields"]
-          token = fields["token"]["stringValue"]
+          fields = request(url, access)["fields"]
 
           if not fields["enabled"]["booleanValue"]:
-              sys.exit("Reminders are disabled in the app.")
+              sys.exit("Reminders are switched off.")
+
+          token = fields["token"]["stringValue"]
 
           if not token:
-              sys.exit("No registered notification token.")
+              sys.exit("No notification token registered.")
+
+          saved_date = fields["date"]["stringValue"]
+          same_day = saved_date == today
+
+          am_done = same_day and fields["amDone"]["booleanValue"]
+          pm_done = same_day and fields["pmDone"]["booleanValue"]
+
+          if session == "am":
+              if am_done:
+                  sys.exit("Morning skincare already completed.")
+              body = "Good morning! Time for your morning skincare. Tick off your routine when finished."
+
+          elif session == "pm":
+              if pm_done:
+                  sys.exit("Evening skincare already completed.")
+              body = "Time for your evening skincare. A little time for yourself. Remember to tick off your routine."
+
+          else:
+              body = "Daily Skin Ritual reminder connection test."
+
+          current = datetime.now(london)
+
+          if current.date() != local.date():
+              sys.exit("Skipped: date changed.")
+
+          if session == "am" and not 8 <= current.hour < 12:
+              sys.exit("Morning reminder window closed.")
+
+          if session == "pm" and not 22 <= current.hour < 24:
+              sys.exit("Evening reminder window closed.")
 
           payload = {
               "message": {
                   "token": token,
                   "notification": {
                       "title": "Daily Skin Ritual",
-                      "body": "Your skincare reminders are connected! This is a test notification."
+                      "body": body
                   },
                   "webpush": {
+                      "headers": {
+                          "TTL": "60"
+                      },
+                      "notification": {
+                          "tag": "daily-skin-ritual"
+                      },
                       "fcm_options": {
                           "link": "https://thesilentslaysh-debug.github.io/daily-skin-ritual/"
                       }
@@ -89,8 +169,9 @@ jobs:
 
           request(
               f"https://fcm.googleapis.com/v1/projects/{project}/messages:send",
+              access,
               payload
           )
 
-          print("Test notification accepted by Firebase.")
+          print("Skincare notification accepted by Firebase.")
           PY
